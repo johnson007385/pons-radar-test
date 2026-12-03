@@ -1,0 +1,77 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>PONS Radar — New Launches &amp; Sniper Detection</title>
+<meta name="description" content="Live radar for new PONS token launches on Robinhood Chain: latest launch feed, 1-hour trending, and sniper detection from on-chain curve trades. No login, no wallet.">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="wrap">
+    <div class="brand">
+      <span class="logo">◉</span>
+      <div>
+        <h1>PONS Radar</h1>
+        <p>New launches &amp; sniper detection — Robinhood Chain (4663)</p>
+      </div>
+    </div>
+    <div class="status">
+      <span id="apiDot" class="dot ok" title="RPC status"></span>
+      <span id="apiStatus">Connecting…</span>
+      <span class="sep">·</span>
+      <span>Last update (UTC): <strong id="lastUpdate">—</strong></span>
+      <span class="sep">·</span>
+      <span>Auto-refresh 20s</span>
+    </div>
+  </div>
+</header>
+
+<main class="wrap">
+  <section class="controls card">
+    <input id="searchInput" type="search" placeholder="Search name / ticker… (e.g. TAROBIRD)" autocomplete="off">
+    <label class="check"><input id="filterNew" type="checkbox"> Only tokens &lt; 1 hour old</label>
+    <label class="check"><input id="filterSniper" type="checkbox"> Only sniped ones</label>
+    <button id="btnRefresh" class="btn">↻ Refresh now</button>
+    <button id="btnPause" class="btn ghost">⏸ Pause auto-refresh</button>
+  </section>
+
+  <section>
+    <h2>⭐ Featured token</h2>
+    <div id="featuredBox"><p class="muted">Loading…</p></div>
+  </section>
+
+  <section>
+    <h2>🔥 Trending 1h <span class="hint">by 1-hour volume (USD)</span></h2>
+    <div id="trendingList" class="trend-grid"><p class="muted">Loading…</p></div>
+  </section>
+
+  <section>
+    <h2>🆕 New launches <span class="hint">newest first · <span id="feedCount">0</span> tokens · last ~14h</span></h2>
+    <div id="feedList" class="feed"><p class="muted">Loading…</p></div>
+  </section>
+
+  <section class="card">
+    <h2>🔍 Token detail</h2>
+    <p class="muted">Paste a token contract address (0x…) to see its price, graduation progress, latest curve trades, and sniper analysis.</p>
+    <div class="detail-search">
+      <input id="detailAddr" type="text" placeholder="0x…" autocomplete="off" spellcheck="false">
+      <button id="btnDetail" class="btn">Check token</button>
+    </div>
+    <div id="detailPanel"><p class="muted">No token checked yet. Click a token in the feed to fill it in automatically.</p></div>
+  </section>
+
+  <footer class="muted small">
+    Data: Robinhood Chain public RPC (<code>rpc.mainnet.chain.robinhood.com</code>, chain 4663) + DexScreener (<code>api.dexscreener.com</code>) · ETH price from DexScreener WETH pair ·
+    Sniper = first buy from a <b>non-creator</b> wallet &gt; 0.05 ETH (or &gt; $100 for non-ETH pairs) within the first 5 minutes after launch · Dev buys via the PONS LaunchAndBuy router are excluded ·
+    DexScreener only lists a token once it has a DEX pair (graduated tokens); pre-graduation price / mcap is computed from the bonding-curve reserves ·
+    Graduation for ETH launches: 4.2 ETH collected → Uniswap V4 pool, permanently locked · Launch fee 0.0005 ETH · 1B fixed supply ·
+    Sniper "sold back" only tracks curve sells — trades after graduation happen on the Uniswap V4 pool and are not tracked here ·
+    Not financial advice. DYOR.
+  </footer>
+</main>
+
+<script src="app.js"></script>
+</body>
+</html>
