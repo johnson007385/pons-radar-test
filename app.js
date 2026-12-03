@@ -46,12 +46,27 @@
    So: batches are capped at 10 calls, chunks are paced 250ms apart, single
    calls retry on 429 with backoff, enrichment runs 2-at-a-time, the feed
    renders before enrichment (first paint), and refresh cycles never overlap.
+   BUG FOUND 3 Dec 2026 (by the failHard test): the rate-limit patch deleted
+   the `hex()` helper that getLogsChunked relies on, so EVERY log query threw
+   ReferenceError — and the old silent catch hid it, producing the fake
+   "RPC OK · 0 launches loaded" in the browser. hex() is restored below.
+   FALLBACK SEARCH (3 Dec 2026): nine public endpoints probed live — none can
+   serve the app's eth_getLogs ranges (see RPC_FALLBACK note), so no fallback
+   is wired; the primary remains the only usable log source.
    pons.family was unreachable from our VM, so the
    https://pons.family/token/<addr> deep-link path is UNVERIFIED — check it in a
    browser before relying on it. */
 'use strict';
 
 var RPC = 'https://rpc.mainnet.chain.robinhood.com';
+var RPC_FALLBACK = null; // second endpoint, if one ever verifies (see header notes).
+// Fallback search, 3 Dec 2026: NINE public endpoints probed live from this VM —
+// NONE can serve the app's eth_getLogs ranges, so no fallback is wired.
+// publicnode: getLogs archive-gated (needs token). drpc: max 100-block ranges.
+// hypersync: 401, needs API token. blockreq: only last 1024 blocks.
+// daybreak: max range <2000 blocks. blockvectra: max 100 blocks.
+// alchemy demo: empty response. ankr: 403. blast public: hangs (no response).
+// The primary remains the only endpoint that serves 100k-block log ranges.
 var DEX = 'https://api.dexscreener.com';
 var PONS_SITE = 'https://pons.family';
 var BLOCKSCOUT = 'https://robinhoodchain.blockscout.com';
@@ -99,6 +114,8 @@ var state = {
   paused: false,
   lastUpdate: null,
   lastError: null,
+  logFailures: 0,        // eth_getLogs slices that failed in the current cycle
+  logLastError: null,    // message of the most recent log failure
   lastSeenBlock: 0,
   firstLoadDone: false,
 };
@@ -187,6 +204,7 @@ function decodeAbiUint(hexData) {
    The public RPC rate-limits hard: a 60-call batch is rejected with HTTP 429,
    and ~50% of rapid sequential batches fail the same way (reproduced live
    3 Dec 2026). Every call below is therefore paced and retried. */
+function hex(n) { return '0x' + Number(n).toString(16); }
 function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
 function isRateLimit(e) {
   var m = String((e && e.message) || e || '');
@@ -259,8 +277,20 @@ async function ethCall(to, data) {
   try { return await rpcCall('eth_call', [{ to: to, data: data }, 'latest']); }
   catch (e) { return null; }
 }
-async function getLogsChunked(addresses, topics, fromBlock, toBlock) {
+/* getLogs over a range, in CHUNK_BLOCKS pieces. Failures are COUNTED, never
+   hidden: every failed 10k-block slice bumps state.logFailures and records its
+   message. If failHard is true and NOTHING was retrieved at all, this THROWS,
+   so the caller (refreshCycle) shows a real error instead of a fake
+   "RPC OK · 0 launches loaded". Callers that can live with partial data
+   (curve trades, holder counts) leave failHard off and get whatever logs
+   could be fetched.
+   BUG FIXED 3 Dec 2026: the old code swallowed slice errors with an empty
+   catch (`catch (e2) { }`), so a fully-failed launch fetch returned [] and
+   the site reported "RPC OK · 0 launches" while the feed was empty. */
+async function getLogsChunked(addresses, topics, fromBlock, toBlock, failHard) {
   var all = [];
+  var failed = 0;
+  var lastErr = null;
   var from = fromBlock;
   while (from <= toBlock) {
     var to = Math.min(from + CHUNK_BLOCKS - 1, toBlock);
@@ -271,6 +301,7 @@ async function getLogsChunked(addresses, topics, fromBlock, toBlock) {
       }]);
       all = all.concat(logs || []);
     } catch (e) {
+      lastErr = e;
       // retry the chunk in smaller slices (10k blocks)
       var f2 = from;
       while (f2 <= to) {
@@ -281,11 +312,18 @@ async function getLogsChunked(addresses, topics, fromBlock, toBlock) {
             fromBlock: hex(f2), toBlock: hex(t2),
           }]);
           all = all.concat(l2 || []);
-        } catch (e2) { /* skip this slice, note it in state */ }
+        } catch (e2) { failed++; lastErr = e2; }
         f2 = t2 + 1;
       }
     }
     from = to + 1;
+  }
+  if (failed > 0) {
+    state.logFailures = (state.logFailures || 0) + failed;
+    state.logLastError = (lastErr && lastErr.message) || String(lastErr);
+  }
+  if (failHard && all.length === 0 && failed > 0) {
+    throw new Error('eth_getLogs failed (' + failed + ' slice(s)): ' + (state.logLastError || 'unknown error'));
   }
   return all;
 }
@@ -741,7 +779,8 @@ function renderStatus() {
   if (state.lastError) {
     dot.className = 'dot bad'; st.textContent = 'RPC error: ' + state.lastError;
   } else {
-    dot.className = 'dot ok'; st.textContent = 'RPC OK · ' + state.tokens.length + ' launches loaded · ETH ' + (state.ethPriceUsd ? '$' + Number(state.ethPriceUsd).toLocaleString('en-US') : '—');
+    dot.className = 'dot ok'; st.textContent = 'RPC OK · ' + state.tokens.length + ' launches loaded · ETH ' + (state.ethPriceUsd ? '$' + Number(state.ethPriceUsd).toLocaleString('en-US') : '—')
+      + (state.logFailures ? ' · ⚠ ' + state.logFailures + ' log slice(s) failed (partial data)' : '');
   }
   el('lastUpdate').textContent = state.lastUpdate
     ? state.lastUpdate.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', second: '2-digit', timeZone: 'UTC' }) + ' UTC'
@@ -755,7 +794,7 @@ async function fetchNewLaunches(fromBlock, toBlock) {
   var logs = await getLogsChunked(
     [V2_FACTORY, V1_FACTORY, V1_LEGACY_FACTORY],
     [[T_LAUNCHED_V2, T_LAUNCHED_V1]],
-    fromBlock, toBlock);
+    fromBlock, toBlock, true); // failHard: a total log failure must surface, not read as "0 launches"
   var fresh = [];
   var blocks = [];
   logs.forEach(function (log) {
@@ -841,6 +880,8 @@ async function checkSnipersForNew() {
 async function refreshCycle() {
   if (state.refreshing) return; // never overlap cycles: the RPC 429s under bursts
   state.refreshing = true;
+  state.logFailures = 0;
+  state.logLastError = null;
   try {
     var latest = Number.parseInt(await rpcCall('eth_blockNumber', []), 16);
     var from = state.firstLoadDone
@@ -1057,6 +1098,12 @@ if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
     esc: esc, rawToNum: rawToNum, fmtUsd: fmtUsd, fmtEth: fmtEth,
     rpcCall: rpcCall, rpcBatch: rpcBatch, sleep: sleep,
+    getLogsChunked: getLogsChunked,
+    // test-only hooks (Node): point the RPC layer at another URL and back.
+    _setRpc: function (u) { RPC = u; },
+    _getRpc: function () { return RPC; },
+    _setRpcFallback: function (u) { RPC_FALLBACK = u; },
+    _getRpcFallback: function () { return RPC_FALLBACK; },
     fmtPriceUsd: fmtPriceUsd, fmtAge: fmtAge, shortAddr: shortAddr,
     ipfsToHttp: ipfsToHttp, phaseLabel: phaseLabel,
     decodeV2Launch: decodeV2Launch, decodeV1Launch: decodeV1Launch,
