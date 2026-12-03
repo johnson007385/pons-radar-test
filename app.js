@@ -53,20 +53,28 @@
    FALLBACK SEARCH (3 Dec 2026): nine public endpoints probed live — none can
    serve the app's eth_getLogs ranges (see RPC_FALLBACK note), so no fallback
    is wired; the primary remains the only usable log source.
+   RPC PROXY (3 Dec 2026, 22:36 WIB): the phone browser cannot reach the
+   direct RPC at all ("Failed to fetch" on every call, both deployments,
+   reproduced live) while the VM + cloud browser reach it fine — the phone's
+   network path to rpc.mainnet.chain.robinhood.com is broken. So the primary
+   RPC is now a Cloudflare Worker proxy (pons-rpc-proxy.nekoslimeyin.workers.dev)
+   that forwards JSON-RPC to the direct RPC; the direct RPC stays as fallback
+   (rpcCall tries the proxy first, then the direct URL). Worker code:
+   ~/workspace/pons-radar/worker.js. Proxy verified live: eth_chainId -> 0x1237.
    pons.family was unreachable from our VM, so the
    https://pons.family/token/<addr> deep-link path is UNVERIFIED — check it in a
    browser before relying on it. */
 'use strict';
 
-var RPC = 'https://rpc.mainnet.chain.robinhood.com';
-var RPC_FALLBACK = null; // second endpoint, if one ever verifies (see header notes).
+var RPC = 'https://pons-rpc-proxy.nekoslimeyin.workers.dev/'; // Cloudflare Worker proxy (primary: phone browsers can't reach the direct RPC)
+var RPC_FALLBACK = 'https://rpc.mainnet.chain.robinhood.com'; // direct RPC, tried if the proxy fails
 // Fallback search, 3 Dec 2026: NINE public endpoints probed live from this VM —
-// NONE can serve the app's eth_getLogs ranges, so no fallback is wired.
+// NONE can serve the app's eth_getLogs ranges, so no third-party fallback exists.
 // publicnode: getLogs archive-gated (needs token). drpc: max 100-block ranges.
 // hypersync: 401, needs API token. blockreq: only last 1024 blocks.
 // daybreak: max range <2000 blocks. blockvectra: max 100 blocks.
 // alchemy demo: empty response. ankr: 403. blast public: hangs (no response).
-// The primary remains the only endpoint that serves 100k-block log ranges.
+// The proxy + direct RPC are the only two endpoints; both serve 100k-block ranges.
 var DEX = 'https://api.dexscreener.com';
 var PONS_SITE = 'https://pons.family';
 var BLOCKSCOUT = 'https://robinhoodchain.blockscout.com';
@@ -211,31 +219,34 @@ function isRateLimit(e) {
   return /too many requests|429/i.test(m);
 }
 async function rpcCall(method, params) {
-  var delays = [0, 700, 2000, 4000];
+  var endpoints = [RPC];
+  if (RPC_FALLBACK && RPC_FALLBACK !== RPC) endpoints.push(RPC_FALLBACK);
   var lastErr = null;
-  for (var attempt = 0; attempt < delays.length; attempt++) {
-    if (delays[attempt]) await sleep(delays[attempt]);
-    try {
-      var res = await fetch(RPC, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ jsonrpc: '2.0', method: method, params: params, id: 1 }),
-      });
-      var j = await res.json();
-      if (j.error) {
-        var msg = j.error.message || JSON.stringify(j.error);
-        var err = new Error(method + ': ' + msg);
-        if (j.error.code === 429 || isRateLimit(err)) {
+  for (var ep = 0; ep < endpoints.length; ep++) {
+    var url = endpoints[ep];
+    var delays = [0, 700, 2000, 4000];
+    for (var attempt = 0; attempt < delays.length; attempt++) {
+      if (delays[attempt]) await sleep(delays[attempt]);
+      try {
+        var res = await fetch(url, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ jsonrpc: '2.0', method: method, params: params, id: 1 }),
+        });
+        var j = await res.json();
+        if (j.error) {
+          var msg = j.error.message || JSON.stringify(j.error);
+          var err = new Error(method + ': ' + msg);
           lastErr = err;
-          if (attempt < delays.length - 1) continue;
+          if ((j.error.code === 429 || isRateLimit(err)) && attempt < delays.length - 1) continue;
+          break; // non-rate-limit error: try the next endpoint
         }
-        throw err;
+        return j.result;
+      } catch (e) {
+        lastErr = e;
+        // Retry rate limits and transient network failures; anything else tries the next endpoint.
+        if (attempt < delays.length - 1 && (isRateLimit(e) || /network|failed to fetch|load failed|econnreset|etimedout/i.test(String((e && e.message) || e)))) continue;
+        break;
       }
-      return j.result;
-    } catch (e) {
-      lastErr = e;
-      // Retry rate limits and transient network failures; anything else throws now.
-      if (attempt < delays.length - 1 && (isRateLimit(e) || /network|failed to fetch|load failed|econnreset|etimedout/i.test(String((e && e.message) || e)))) continue;
-      throw e;
     }
   }
   throw lastErr || new Error(method + ': RPC failed');
